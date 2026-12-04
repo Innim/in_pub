@@ -1,3 +1,13 @@
+## 3.8.1
+
+### Fixed
+- A rotated refresh token is stored the moment the provider hands it back, rather than after the two calls that follow it. A fault on either one discarded it while the old token had already been spent, and the account's tokens then failed until somebody signed in from a browser.
+- A credential refused because the provider rejected the grant is reconsidered after `--auth-revalidate-interval`, instead of staying refused for as long as the server runs.
+
+### Changed
+- A refresh the provider rejects now marks the account as needing a sign-in, not as blocked upstream, and tells `dart pub` that this server could not renew its access and that one browser sign-in restores it. A profile the provider refuses to hand over is still a block.
+- The provider's refresh token lifetime should be set to a week; a day strands tokens over a quiet weekend. See the client registration table in the README.
+
 ## 3.8.0
 
 ### Added

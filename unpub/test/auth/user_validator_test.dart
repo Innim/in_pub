@@ -130,6 +130,143 @@ void main() {
     });
   });
 
+  group('a refusal noted for a credential', () {
+    test('lapses, so the account is asked about again', () async {
+      // The note stands in for a check nobody awaited. It used to stand in
+      // for every later one as well: a credential check consults it ahead of
+      // both age branches, and an account with no browser sessions is never
+      // swept either — so one `invalid_grant` refused every token that
+      // account had for the life of the process, with only a browser sign-in
+      // to clear it. `invalid_grant` is also what a refresh racing a
+      // rotation earns, and what one that has merely expired earns, so the
+      // answer has to be revisited rather than kept.
+      build(makeConfig(interval: const Duration(milliseconds: 200)));
+      var user = await seedUser(age: const Duration(hours: 1));
+      provider.refreshError = IdentityRevokedException('invalid_grant');
+
+      expect((await validator.ensureValid(user, interactive: false)).isAllowed,
+          isFalse);
+      expect(provider.refreshCalls, 1);
+
+      // Inside the window the note answers, and the provider is left alone.
+      expect((await validator.ensureValid(user, interactive: false)).isAllowed,
+          isFalse);
+      expect(provider.refreshCalls, 1);
+
+      provider.refreshError = null;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      var after = await validator.ensureValid((await store.getUser('user-1'))!,
+          interactive: false);
+
+      expect(after.isAllowed, isTrue,
+          reason: 'the note lapsed, so the provider was asked again');
+      expect(provider.refreshCalls, 2);
+    });
+  });
+
+  group('a refusal that has lapsed inside the soft window', () {
+    test('reopens the question instead of reopening access', () async {
+      // The dangerous half of letting the note lapse. Inside the soft window
+      // a credential is served from the record and the provider asked behind
+      // the request — and a refusal writes nothing to the record, so it goes
+      // on looking exactly as fresh. Handing that shortcut back would serve
+      // a revoked credential once per interval until the hard deadline,
+      // which is the hole the note exists to close.
+      build(makeConfig(interval: const Duration(milliseconds: 200)));
+      var user = await seedUser(age: const Duration(minutes: 10));
+      provider.refreshError = IdentityRevokedException('invalid_grant');
+
+      expect((await validator.ensureValid(user, interactive: false)).isAllowed,
+          isTrue,
+          reason: 'the soft window answers from the record, as it always has');
+      await settle();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      var after = await validator.ensureValid((await store.getUser('user-1'))!,
+          interactive: false);
+
+      expect(after.isAllowed, isFalse);
+      expect(provider.refreshCalls, 2,
+          reason: 'and the question was asked in front of the request');
+    });
+
+    test('stands when the question it reopened cannot be answered', () async {
+      // An outage is not evidence that a refusal was wrong. This is the one
+      // path where "could not confirm" must not be served: the account has
+      // already been refused on an answer the provider did give.
+      build(makeConfig(interval: const Duration(milliseconds: 200)));
+      var user = await seedUser(age: const Duration(minutes: 10));
+      provider.refreshError = IdentityRevokedException('invalid_grant');
+      await validator.ensureValid(user, interactive: false);
+      await settle();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      provider.refreshError = IdentityUnavailableException('timeout');
+      var after = await validator.ensureValid((await store.getUser('user-1'))!,
+          interactive: false);
+
+      expect(after.isAllowed, isFalse);
+      expect(after.reason, contains('sign in'),
+          reason: 'the refusal that stands is the one already reached');
+    });
+
+    test('is not forgotten while the question it reopened is open', () async {
+      // Dropping the note on the way to fetch an answer let a second
+      // credential request find none, take the soft window and be served
+      // while the check was still running.
+      build(makeConfig(interval: const Duration(milliseconds: 200)));
+      var user = await seedUser(age: const Duration(minutes: 10));
+      provider.refreshError = IdentityRevokedException('invalid_grant');
+      await validator.ensureValid(user, interactive: false);
+      await settle();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      var stored = (await store.getUser('user-1'))!;
+      var both = await Future.wait([
+        validator.ensureValid(stored, interactive: false),
+        validator.ensureValid(stored, interactive: false),
+      ]);
+
+      expect(both.map((r) => r.isAllowed), everyElement(isFalse));
+    });
+  });
+
+  group('a rotated refresh token', () {
+    test('is stored before the call that can lose it', () async {
+      // The provider spends the token it was handed and issues a new one.
+      // Dropping that new one because a later call failed cost the account
+      // its grant outright: the next refresh presents a spent token and
+      // earns `invalid_grant`, which nothing can tell from a revocation and
+      // only a browser sign-in could clear. So it is written the moment it
+      // arrives, before the profile read.
+      var user = await seedUser(age: const Duration(hours: 1));
+      provider.nextRefreshToken = 'refresh-rotated';
+      provider.userInfoError = IdentityUnavailableException('timeout');
+
+      await validator.ensureValid(user, interactive: false);
+
+      var stored = await store.getUser('user-1');
+      expect(crypto.decrypt(stored!.refreshTokenEnc!), 'refresh-rotated');
+    });
+
+    test('is stored without claiming the account was confirmed', () async {
+      // Nothing had been read about the account at that point, so the write
+      // that saves the token must not move `lastValidatedAt` — and the
+      // attempt still counts against the budget an outage spends.
+      var user = await seedUser(age: const Duration(hours: 1));
+      var before = user.lastValidatedAt;
+      provider.nextRefreshToken = 'refresh-rotated';
+      provider.userInfoError = IdentityUnavailableException('timeout');
+
+      await validator.ensureValid(user, interactive: false);
+
+      var stored = (await store.getUser('user-1'))!;
+      expect(stored.lastValidatedAt, before);
+      expect(stored.validationFailures, 1);
+    });
+  });
+
   group('a provider that stops reporting an address', () {
     test('does not clear the one already on record', () async {
       // `/userinfo` answers with an empty `email` when the claim is missing —
@@ -175,15 +312,25 @@ void main() {
   });
 
   group('an account the provider no longer vouches for', () {
-    test('is blocked when the grant is rejected', () async {
+    test('is asked to sign in again when the grant itself is rejected',
+        () async {
+      // Refused, but not recorded as a block. `invalid_grant` on a refresh
+      // is not evidence about the account: an expired refresh token and one
+      // that was merely spent earn the same answer, and there is no access
+      // token left to ask anything with. A block claimed a verdict the
+      // provider never gave and offered no way back; a sign-in is the only
+      // thing that mints a refresh token, so that is what is asked for.
       var user = await seedUser(age: const Duration(hours: 1));
       provider.refreshError = IdentityRevokedException('invalid_grant');
 
       var result = await validator.ensureValid(user);
       expect(result.isAllowed, isFalse);
+      expect(result.recoverable, isTrue,
+          reason: 'so the access-denied page offers the sign-in that fixes it');
 
       var stored = await store.getUser('user-1');
-      expect(stored!.status, UserStatus.blockedUpstream);
+      expect(stored!.status, UserStatus.needsSignIn);
+      expect(stored.blockedReason, contains('sign in'));
     });
 
     test('is blocked when the profile can no longer be read', () async {
@@ -225,20 +372,20 @@ void main() {
 
     test('is refused for a credential without blocking or ending sessions',
         () async {
-      // The revocation is real and the credential is refused for it — but a
-      // `dart pub publish` from CI is no place to end the owner's browser
-      // sessions: they did not run it, may not be at a keyboard, and cannot
-      // act on the sign-in prompt that would follow. The evidence is softer
-      // than it looks, too: `invalid_grant` is also what a refresh token
-      // that was merely *spent* earns, which is what a credential check
-      // racing a rotation produces.
+      // The credential is refused — but a `dart pub publish` from CI is no
+      // place to end the owner's browser sessions: they did not run it, may
+      // not be at a keyboard, and cannot act on the sign-in prompt that
+      // would follow. The evidence is softer than it looks, too:
+      // `invalid_grant` is also what a refresh token that was merely *spent*
+      // earns, which is what a credential check racing a rotation produces.
       var user = await seedUser(age: const Duration(hours: 1));
       provider.refreshError = IdentityRevokedException('invalid_grant');
 
       var result = await validator.ensureValid(user, interactive: false);
 
       expect(result.isAllowed, isFalse);
-      expect(result.reason, contains('no longer authorised'));
+      expect(result.reason, contains('sign in'),
+          reason: 'the terminal is told what actually restores the token');
       expect((await store.getUser('user-1'))!.status, UserStatus.active,
           reason: 'the block belongs to the next interactive check, not to a '
               'job the account owner does not control');
@@ -296,7 +443,7 @@ void main() {
           interactive: false);
 
       expect(second.isAllowed, isFalse);
-      expect(second.reason, contains('no longer authorised'));
+      expect(second.reason, contains('sign in'));
       expect(provider.refreshCalls, 1,
           reason: 'the answer is remembered, not asked for a second time');
       expect((await store.getUser('user-1'))!.status, UserStatus.active,
@@ -333,7 +480,7 @@ void main() {
       var next = await validator.ensureValid(after, interactive: false);
 
       expect(next.isAllowed, isFalse);
-      expect(next.reason, contains('no longer authorised'));
+      expect(next.reason, contains('sign in'));
     });
 
     test('but an administrator restoring access does hand it back', () async {
