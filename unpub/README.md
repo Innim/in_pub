@@ -81,10 +81,10 @@ never the browser) using the **authorization code** flow, and note down its
 | Client type | Confidential |
 | Flow / grant type | Authorization code |
 | Scopes the client may request | `openid profile email groups offline_access` |
-| Refresh token lifetime | Longer than `--auth-session-ttl`, or unlimited |
+| Refresh token lifetime | A week (`604800` seconds). See below — this is the one timing that strands tokens if it is too short. |
 | PKCE | Supported (always used; harmless if the provider ignores it) |
 
-Two of these are worth being careful about.
+Three of these are worth being careful about.
 
 **The redirect uri must match byte for byte.** It is derived from
 `--auth-public-url` by appending `/auth/callback`: with `--auth-public-url
@@ -105,6 +105,27 @@ session rather than quietly issuing one that would outlive a revocation. Some
 providers only issue refresh tokens when the scope is explicitly permitted for
 the client.
 
+**The refresh token has to outlive the gaps between uses.** A week is the
+value to start from. This is a timer on *pub tokens*, not on browser sessions,
+which is why it is easy to set wrong: a personal token is only as good as the
+refresh token stored for its owner, and nothing but a browser sign-in mints a
+new one.
+
+What keeps it alive is use. Each revalidation presents it, and a provider that
+rotates refresh tokens — Nextcloud's `oidc` app does — hands back a new one,
+so the week starts again. What triggers a revalidation is a request: a page
+load, or a `dart pub` call carrying a token. The background sweep does it too,
+but only for accounts holding a live browser session, so once those have aged
+out (`--auth-session-idle`, 8 hours by default) the account's own pub traffic
+is all that is left. With a provider that does *not* rotate, the clock runs
+from the sign-in and only another sign-in resets it, so the lifetime has to
+cover the whole period a token is expected to work.
+
+Set it to a day and a quiet weekend is enough to strand a CI token until
+somebody next opens the web UI. Set it to a week and an ordinary absence costs
+nothing, while a longer one asks for a single sign-in — which is what the
+publisher is told in their terminal, in those words.
+
 If the provider can restrict which claims a client sees, allow at least `sub`,
 `email`, `name` and `groups`. Group membership is read from the `userinfo`
 endpoint, not the id token, so it is enough for those claims to be available
@@ -118,6 +139,18 @@ app store. It adds its own section to the admin settings, in the left-hand
 menu, where clients are registered and per-client scopes, claims, flows and
 token lifetimes are configured. Fill it in as above; the issuer is the
 Nextcloud base url, e.g. `https://cloud.example.org`.
+
+The refresh token lifetime is the one value to set deliberately — in the
+client's own settings if this version of the app offers it there, and
+otherwise through the app setting behind it:
+
+```sh
+occ config:app:get oidc refresh_expire_time
+occ config:app:set oidc refresh_expire_time --value 604800
+```
+
+A week is `604800` seconds. The app rotates refresh tokens, so every
+revalidation starts that week again.
 
 Nextcloud's *built-in* OAuth2 app will not work: it is plain OAuth2 with no
 `userinfo` endpoint and no group claims, and its tokens grant full read/write
@@ -195,6 +228,19 @@ intervals — and all have workable defaults. Run `in_pub --help` for the list.
   `--auth-revalidate-max-failures` checks, and then stop until the account
   signs in through the browser again, which is what restores this server's
   ability to check it.
+
+- **A grant this server cannot renew asks for a sign-in, and says so.** A
+  provider that rejects the refresh itself is not read as a revocation: an
+  expired refresh token, one that was merely spent, and a revoked one all
+  answer `invalid_grant`, and with no access token left there is nothing to
+  tell them apart with. So the account is recorded as needing a sign-in rather
+  than blocked — a block states a verdict the provider never gave, and offers
+  no way back — its sessions end, and a token is refused with the reason: that
+  this server could not renew its access, and one sign-in from a browser
+  restores it. That refusal is reconsidered every
+  `--auth-revalidate-interval`, so a grant that comes back, or one that was
+  only racing a token rotation, starts working again without anyone being
+  asked for anything.
 
 #### Making the pub client private too
 
@@ -298,6 +344,7 @@ Common answers, and what they mean:
 | Sign-in works, then "not a member of a group with access" | `groups` is missing from `userinfo`. The log warns about this explicitly. Allow the `groups` scope *and* claim for the client. |
 | "The identity provider did not issue a refresh token" | Seen only after the server has already asked the provider to prompt for consent again and still received none. `offline_access` is not permitted for this client, or the provider only issues refresh tokens in a non-default mode. |
 | `invalid_grant` right after signing in | The authorization code expired or was replayed — usually a stale browser tab or a reloaded callback url. |
+| A token that worked stops after a quiet spell, and signing in from a browser fixes it | The provider's refresh token lifetime is shorter than the gap between uses of that token. Raise it to a week — see [Register a client](#1-register-a-client-with-your-provider). The account shows as needing a sign-in on `/auth/admin`, and the log carries `could not renew the grant for <user>`. |
 
 #### Trying it locally
 

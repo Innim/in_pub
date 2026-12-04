@@ -164,7 +164,7 @@ class UserValidator {
   /// An account the provider has stopped vouching for, or one the allowed
   /// groups no longer cover, is refused whoever is asking. Writing nothing
   /// is not the same as forgetting, though: the refusal is remembered in
-  /// [_refusals] for as long as this process runs, and consulted below
+  /// [_refusals] for one `--auth-revalidate-interval`, and consulted below
   /// before either age branch. Without that the soft window answers the next
   /// request from the same untouched record and revalidates in the
   /// background again — discovering the same refusal, discarding it again —
@@ -259,22 +259,51 @@ class UserValidator {
     // rotation, and refusing a person their own UI on it — with no block
     // recorded, so no sign-in offered and nothing to explain it — is the
     // write-free version of the harm this whole path exists to avoid.
+    //
+    // A note that has lapsed is the interesting case, and it is not the same
+    // as no note at all. What lapsed is this server's willingness to keep
+    // answering from it — not the refusal, which nothing has since answered:
+    // the record it declined to touch still looks exactly as fresh as it did,
+    // so the soft window below would serve the credential and ask the
+    // provider *behind* the request, once per interval, for as long as the
+    // record stayed inside `--auth-revalidate-hard`. That is the hole the
+    // note was introduced to close. So a lapse buys a question, asked in
+    // front of the request, and the refusal stands unless that question
+    // comes back with a confirmation.
+    _Refusal? reopened;
     if (!interactive) {
-      var remembered = _refusalFor(user);
-      if (remembered != null) return ValidationResult.denied(remembered);
+      var noted = _notedFor(user);
+      if (noted != null) {
+        if (noted.until.isAfter(DateTime.now())) {
+          return ValidationResult.denied(noted.reason);
+        }
+        // Left in the map, deliberately. Everything below this point awaits,
+        // and a second credential request arriving in one of those gaps
+        // would find no note, take the soft window and be served while the
+        // question was still open — the very thing the branch below is here
+        // to prevent. A store fault inside the check would lose the refusal
+        // outright, since nothing afterwards would write it back. So the
+        // note is retired by an answer and not by the request that went to
+        // fetch one: a confirmation drops it, a refusal and a check that
+        // reached neither rewrite it with a fresh window, and a record that
+        // has moved on retires it in [_notedFor].
+        reopened = noted;
+      }
     }
 
     var age = _validationAge(user);
-    if (age < config.revalidateInterval) return ValidationResult.ok(user);
+    if (reopened == null) {
+      if (age < config.revalidateInterval) return ValidationResult.ok(user);
 
-    // Still comfortably inside the window: serve this request from what we
-    // know and refresh in the background, so revalidation never sits in front
-    // of a user's page load.
-    if (age < config.revalidateHard &&
-        user.validationFailures < config.revalidateMaxFailures) {
-      unawaited(_guard(_validate(user, interactive: interactive),
-          'background revalidation of ${user.id} failed'));
-      return ValidationResult.ok(user);
+      // Still comfortably inside the window: serve this request from what we
+      // know and refresh in the background, so revalidation never sits in
+      // front of a user's page load.
+      if (age < config.revalidateHard &&
+          user.validationFailures < config.revalidateMaxFailures) {
+        unawaited(_guard(_validate(user, interactive: interactive),
+            'background revalidation of ${user.id} failed'));
+        return ValidationResult.ok(user);
+      }
     }
 
     // Past the window: the answer has to be current before we serve anything.
@@ -288,6 +317,24 @@ class UserValidator {
       // request is refused with the same words either way.
       return ValidationResult.denied(refusal);
     }
+
+    // The check ran because a refusal had lapsed, and it did not come back
+    // with a confirmation: an unreachable provider, or nothing left to ask
+    // with. Neither is evidence that the refusal was wrong, and this is the
+    // one path where "could not tell" must not be served — the account has
+    // already been refused once on an answer the provider did give. So the
+    // refusal stands, and stands for another interval.
+    if (reopened != null) {
+      var confirmed = verdict.user;
+      if (confirmed == null ||
+          confirmed.lastValidatedAt == reopened.confirmedAt) {
+        _log.warning('refusing a credential for ${user.id} again: the check '
+            'its refusal reopened could not confirm the account');
+        _note(confirmed ?? user, reopened.reason);
+        return ValidationResult.denied(reopened.reason);
+      }
+    }
+
     var refreshed = verdict.user;
     if (refreshed == null) {
       var current = await store.getUser(user.id);
@@ -401,14 +448,92 @@ class UserValidator {
   /// to restore access. A changed `--auth-allowed-groups` needs no rule at
   /// all: it is a startup flag, so changing it restarts the process and
   /// every note goes with it.
-  String? _refusalFor(StoredUser user) {
+  ///
+  /// The lapse is not checked here: a note the clock has retired still says
+  /// what was refused and what the record looked like when it was, and
+  /// `_ensureValid` needs both. See [_Refusal.until].
+  _Refusal? _notedFor(StoredUser user) {
     var noted = _refusals[user.id];
     if (noted == null) return null;
-    if (!noted.stillStandsFor(user)) {
+    if (!noted.appliesTo(user)) {
       _refusals.remove(user.id);
       return null;
     }
-    return noted.reason;
+    return noted;
+  }
+
+  /// Remembers a refusal that was reached without writing anything down.
+  void _note(StoredUser user, String reason) =>
+      _refusals[user.id] = _Refusal(reason,
+          status: user.status,
+          confirmedAt: user.lastValidatedAt,
+          until: DateTime.now().add(config.revalidateInterval));
+
+  /// Records one check that could not be completed, and goes on serving the
+  /// user from the stored record.
+  ///
+  /// An unreachable provider is not a revocation. The count is what
+  /// `--auth-revalidate-max-failures` and the hard deadline are measured
+  /// against, so this is the whole of the bound on an outage.
+  Future<_Verdict> _countFailure(StoredUser user, String message) async {
+    var failures = user.validationFailures + 1;
+    _log.warning(
+        'could not revalidate ${user.id} (attempt $failures): $message');
+    await store.recordValidation(user.id, failures: failures);
+    return _Verdict.checked(await store.getUser(user.id));
+  }
+
+  /// The provider rejected the refresh grant, so this server can no longer
+  /// renew its access to the account.
+  ///
+  /// Deliberately not [_refuse], though both arrive as
+  /// `IdentityRevokedException`. A profile the provider will not hand over is
+  /// evidence about the account — a disabled or deleted user cannot
+  /// authenticate, so `userinfo` cannot succeed for one. `invalid_grant` on a
+  /// refresh is not: it is equally what an *expired* refresh token earns, and
+  /// what a *spent* one earns, and nothing here can tell the three apart,
+  /// because there is no access token left to ask anything with.
+  ///
+  /// Recording that as a block stated a verdict the provider never gave. It
+  /// left an administrator looking at an account blocked upstream that
+  /// nobody upstream had touched, offered no sign-in because a block is not
+  /// recoverable, and told a publisher their account was no longer
+  /// authorised when the account was perfectly good and it was this server
+  /// that had let the grant lapse — which is what happens to anyone whose
+  /// gap between two `dart pub` runs outlasts the provider's refresh token,
+  /// since nothing else keeps that token alive once their browser sessions
+  /// have aged out.
+  ///
+  /// So this is the same answer as a stored token that no longer decrypts:
+  /// the account needs a sign-in. True whichever of the three it was, and it
+  /// names the only thing that fixes any of them, since a browser sign-in is
+  /// what mints a refresh token.
+  Future<_Verdict> _cannotRenew(StoredUser user,
+      {required bool interactive}) async {
+    const reason = 'this server could not renew its access to your account '
+        'with the identity provider; sign in to this repository from a '
+        'browser once to restore it';
+    // First, before any write, for the reason [_refuse] gives.
+    onAccessWithdrawn?.call(user.id);
+    if (!interactive) {
+      // A credential check writes nothing onto the account: whoever holds
+      // the credential is a CI job, and signing the owner out of every
+      // browser they have open is not that request's business. The refusal
+      // is noted instead, and the note lapses — see [_Refusal.until].
+      _note(user, reason);
+      _log.warning('refusing a credential for ${user.id}: the grant could '
+          'not be renewed. The account is left as it is: a credential check '
+          'must not sign its owner out of the browsers they have open');
+      return const _Verdict.refused(reason);
+    }
+    _refusals.remove(user.id);
+    _log.info('the grant for ${user.id} could not be renewed; ending their '
+        'sessions and asking them to sign in again');
+    await store.setUserStatus(user.id, UserStatus.needsSignIn, reason: reason);
+    await store.revokeUserSessions(user.id, 'please sign in again');
+    // Again, now that the writes are in. Same pairing as [_refuse].
+    onAccessWithdrawn?.call(user.id);
+    return const _Verdict.unconfirmed();
   }
 
   Duration _validationAge(StoredUser user) =>
@@ -564,9 +689,34 @@ class UserValidator {
     }
 
     OidcTokens tokens;
-    AuthenticatedUser fresh;
     try {
       tokens = await provider.refresh(refreshToken);
+    } on IdentityRevokedException catch (e) {
+      // Not a revocation, whatever it looks like. See [_cannotRenew].
+      _log.info('could not renew the grant for ${user.id}: ${e.message}');
+      return await _cannotRenew(user, interactive: interactive);
+    } on IdentityUnavailableException catch (e) {
+      return await _countFailure(user, e.message);
+    }
+
+    // The provider has just spent the token that was presented, and one that
+    // rotates has handed back the only thing that can renew this grant
+    // again. Everything after this line can fail — `userInfo` on a network
+    // blip, the write below it on a database one — and dropping the new
+    // token there cost the account its grant outright: the next refresh
+    // presented a spent token and earned `invalid_grant`, which nothing can
+    // tell from a revocation and only a browser sign-in could clear. So it
+    // is written the moment it arrives, with nothing in between, and it
+    // carries nothing else: no confirmation has been reached yet, so
+    // `lastValidatedAt` and the failure count stay where they are.
+    var rotated = tokens.refreshToken;
+    if (rotated != null && rotated != refreshToken) {
+      await store.recordValidation(user.id,
+          refreshTokenEnc: crypto.encrypt(rotated));
+    }
+
+    AuthenticatedUser fresh;
+    try {
       // The refresh grant alone is not proof the account is still usable —
       // whether it notices a disabled account is up to the provider. Reading
       // the profile is: a disabled or deleted user cannot authenticate, so
@@ -580,13 +730,7 @@ class UserValidator {
           'identity provider',
           interactive: interactive);
     } on IdentityUnavailableException catch (e) {
-      // An unreachable provider is not a revocation. Count it and keep the
-      // user working until the hard deadline says otherwise.
-      var failures = user.validationFailures + 1;
-      _log.warning('could not revalidate ${user.id} '
-          '(attempt $failures): ${e.message}');
-      await store.recordValidation(user.id, failures: failures);
-      return _Verdict.checked(await store.getUser(user.id));
+      return await _countFailure(user, e.message);
     }
 
     if (!config.isAllowedGroup(fresh.groups)) {
@@ -626,12 +770,12 @@ class UserValidator {
           '${user.id}; keeping the one already on record');
     }
 
-    var rotated = tokens.refreshToken;
+    // No `refreshTokenEnc` among these: a rotated token was written the
+    // moment it arrived, and a null one here leaves the record alone.
     await store.recordValidation(
       user.id,
       validatedAt: DateTime.now(),
       failures: 0,
-      refreshTokenEnc: rotated == null ? null : crypto.encrypt(rotated),
       groups: fresh.groups,
       email: address.isEmpty ? null : fresh.email,
       displayName: fresh.displayName,
@@ -676,7 +820,8 @@ class UserValidator {
   /// gets to them within `--auth-revalidate-interval`. An account with no
   /// sessions is never swept and so stays `active` on the administration
   /// screen until somebody signs in — but it has nothing to lose either, and
-  /// its credential goes on being refused for as long as this process runs.
+  /// its credential is refused again on each check that reaches the same
+  /// answer, one `--auth-revalidate-interval` apart.
   Future<_Verdict> _refuse(StoredUser user, String reason,
       {required bool interactive}) async {
     // First, before either branch and before any write. Whatever else this
@@ -695,8 +840,7 @@ class UserValidator {
     // branch has two awaits and calls this again after them.
     onAccessWithdrawn?.call(user.id);
     if (!interactive) {
-      _refusals[user.id] = _Refusal(reason,
-          status: user.status, confirmedAt: user.lastValidatedAt);
+      _note(user, reason);
       _log.warning('refusing a credential for ${user.id}: $reason. The '
           'account is left as it is: a credential check must not sign its '
           'owner out of the browsers they have open');
@@ -735,11 +879,33 @@ class _Refusal {
   final UserStatus status;
   final DateTime? confirmedAt;
 
-  const _Refusal(this.reason,
-      {required this.status, required this.confirmedAt});
+  /// When this note stops answering for the account.
+  ///
+  /// It exists so that a refusal reached by a check nobody awaited is not
+  /// rediscovered and thrown away on every request; it must not become the
+  /// permanent answer, which is what it was. Nothing else in this process
+  /// ever revisits it: a credential check consults the note ahead of both
+  /// age branches, so it never reaches the provider again, and an account
+  /// with no browser sessions is not swept either. One `invalid_grant` —
+  /// which is also what a refresh token that merely raced a rotation earns —
+  /// therefore refused every token the account had for the life of the
+  /// process, long after the cause had gone, and only a browser sign-in
+  /// cleared it.
+  ///
+  /// One `--auth-revalidate-interval`, which is the rate at which a
+  /// signed-in account is re-asked anyway: a credential that stays refused
+  /// costs one provider round trip per interval, and one that should not be
+  /// is refused for an interval rather than forever.
+  final DateTime until;
 
-  /// Whether nothing has happened since that would supersede this refusal.
-  bool stillStandsFor(StoredUser user) =>
+  const _Refusal(this.reason,
+      {required this.status, required this.confirmedAt, required this.until});
+
+  /// Whether nothing has happened to the account since that would supersede
+  /// this refusal. Says nothing about whether it has lapsed: the two are
+  /// answered separately, because a lapse reopens the question while a
+  /// changed record settles it.
+  bool appliesTo(StoredUser user) =>
       user.status == status && user.lastValidatedAt == confirmedAt;
 }
 
