@@ -1,4 +1,4 @@
-## Unreleased
+## 3.8.1
 
 ### Fixed
 - A rotated refresh token is stored the moment the provider hands it back, rather than after the two calls that follow it. A fault on either one discarded it while the old token had already been spent, and the account's tokens then failed until somebody signed in from a browser.
